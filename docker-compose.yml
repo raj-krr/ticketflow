@@ -1,0 +1,206 @@
+name: ticketflow
+
+x-api-common: &api-common
+  image: ${API_IMAGE:-ticketflow-api}:${API_TAG:-local}
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  read_only: true
+  tmpfs:
+    - /tmp
+  volumes:
+    - uploads_data:/data/uploads
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: ticketflow-db
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - max_connections=60
+      - -c
+      - work_mem=4MB
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ticketflow}
+      POSTGRES_USER: ${POSTGRES_USER:-ticketflow_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backups:/backups
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    image: redis:7-alpine
+    container_name: ticketflow-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  api-1:
+    <<: *api-common
+    # Single build owner prevents Buildx parallel export conflicts across api-1, api-2, and worker
+    build:
+      context: .
+      target: api
+      args:
+        APP_VERSION: ${APP_VERSION:-1.0.0}
+    container_name: ticketflow-api-1
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 5000
+      INSTANCE_ID: api-1
+      APP_VERSION: ${API_TAG:-local}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ticketflow_app}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-ticketflow}
+      REDIS_URL: redis://redis:6379
+      LOCAL_UPLOAD_DIR: /data/uploads
+    expose:
+      - "5000"
+    networks:
+      - backend-net
+      - edge-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5000/ready || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  api-2:
+    <<: *api-common
+    container_name: ticketflow-api-2
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 5000
+      INSTANCE_ID: api-2
+      APP_VERSION: ${API_TAG:-local}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ticketflow_app}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-ticketflow}
+      REDIS_URL: redis://redis:6379
+      LOCAL_UPLOAD_DIR: /data/uploads
+    expose:
+      - "5000"
+    networks:
+      - backend-net
+      - edge-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5000/ready || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  worker:
+    <<: *api-common
+    container_name: ticketflow-worker
+    command: ["node", "dist/worker.js"]
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      INSTANCE_ID: worker-1
+      APP_VERSION: ${API_TAG:-local}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ticketflow_app}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-ticketflow}
+      REDIS_URL: redis://redis:6379
+      WORKER_HEARTBEAT_FILE: /tmp/worker-heartbeat
+    networks:
+      - backend-net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"const fs=require('fs');const t=Number(fs.readFileSync('/tmp/worker-heartbeat','utf8'));process.exit(Date.now()-t<60000?0:1)\"",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  nginx:
+    image: ${WEB_IMAGE:-ticketflow-web}:${WEB_TAG:-local}
+    build:
+      context: .
+      target: web
+      args:
+        APP_VERSION: ${WEB_TAG:-local}
+    container_name: ticketflow-nginx
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+    networks:
+      - edge-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/nginx-health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  backend-net:
+    internal: true
+  edge-net:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:
+  uploads_data:
