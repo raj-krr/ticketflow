@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Build outputs
+dist/
+frontend/dist/
+coverage/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Runtime state, logs, backups, local uploads
+logs/
+*.log
+backups/
+*.dump
+*.sql.gz
+uploads/
+.deploy-state/
+*.pem
+*.key
+*.sarif
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
