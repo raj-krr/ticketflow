@@ -1,0 +1,229 @@
+name: CI / CD (Test · Trivy · ECR · OIDC · Zero-Downtime SSM Deploy)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rollback_tag:
+        description: "Optional ECR image tag (e.g. sha-abc123def456) to roll back to. Leave blank to roll back to previous_tag."
+        required: false
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+  security-events: write
+
+concurrency:
+  group: ticketflow-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_API_REPO: ticketflow-api
+  ECR_WEB_REPO: ticketflow-web
+
+jobs:
+  test-and-validate:
+    name: Unit, Concurrency Tests, Frontend Build & Compose Check
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: ticketflow_test
+          POSTGRES_USER: ticketflow_test
+          POSTGRES_PASSWORD: ticketflow_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ticketflow_test -d ticketflow_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Backend TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Build backend production bundle
+        run: npm run build
+
+      - name: Run unit, HTTP smoke & 25-way PostgreSQL concurrency tests
+        env:
+          TEST_DATABASE_URL: postgresql://ticketflow_test:ticketflow_test_password@127.0.0.1:5432/ticketflow_test
+        run: npm test
+
+      - name: Install & build React frontend
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+      - name: Validate Docker Compose syntax (6 services)
+        env:
+          POSTGRES_PASSWORD: ci_placeholder_password
+        run: docker compose config -q
+
+  build-scan-push:
+    name: Build, Trivy Scan & Push to Amazon ECR
+    needs: test-and-validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.sha_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute immutable SHA tag
+        id: meta
+        run: echo "sha_tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Build local API & Web images (multi-stage targets)
+        run: |
+          docker build --target api --build-arg APP_VERSION=${{ steps.meta.outputs.sha_tag }} -t ticketflow-api:${{ steps.meta.outputs.sha_tag }} .
+          docker build --target web --build-arg APP_VERSION=${{ steps.meta.outputs.sha_tag }} -t ticketflow-web:${{ steps.meta.outputs.sha_tag }} .
+
+      - name: Scan API image with Trivy (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ticketflow-api:${{ steps.meta.outputs.sha_tag }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Scan Web (Nginx + SPA) image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ticketflow-web:${{ steps.meta.outputs.sha_tag }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Check if AWS OIDC deploy variables are configured
+        id: aws_cfg
+        run: |
+          if [[ -n "${{ vars.AWS_DEPLOY_ROLE_ARN }}" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "AWS_DEPLOY_ROLE_ARN repository variable not set yet; skipping ECR push."
+          fi
+
+      - name: Configure AWS credentials via GitHub OIDC (no static keys)
+        if: steps.aws_cfg.outputs.configured == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        if: steps.aws_cfg.outputs.configured == 'true'
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag & push immutable SHA + latest images to ECR
+        if: steps.aws_cfg.outputs.configured == 'true'
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          SHA_TAG: ${{ steps.meta.outputs.sha_tag }}
+        run: |
+          docker tag "ticketflow-api:${SHA_TAG}" "${REGISTRY}/${ECR_API_REPO}:${SHA_TAG}"
+          docker tag "ticketflow-api:${SHA_TAG}" "${REGISTRY}/${ECR_API_REPO}:latest"
+          docker push "${REGISTRY}/${ECR_API_REPO}:${SHA_TAG}"
+          docker push "${REGISTRY}/${ECR_API_REPO}:latest"
+
+          docker tag "ticketflow-web:${SHA_TAG}" "${REGISTRY}/${ECR_WEB_REPO}:${SHA_TAG}"
+          docker tag "ticketflow-web:${SHA_TAG}" "${REGISTRY}/${ECR_WEB_REPO}:latest"
+          docker push "${REGISTRY}/${ECR_WEB_REPO}:${SHA_TAG}"
+          docker push "${REGISTRY}/${ECR_WEB_REPO}:latest"
+
+  deploy:
+    name: Zero-Downtime Rolling Deploy via AWS SSM (Auto-Rollback)
+    needs: [test-and-validate, build-scan-push]
+    if: |
+      always() &&
+      needs.test-and-validate.result == 'success' &&
+      (needs.build-scan-push.result == 'success' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check if AWS OIDC & EC2 Instance ID are configured
+        id: aws_cfg
+        run: |
+          if [[ -n "${{ vars.AWS_DEPLOY_ROLE_ARN }}" && -n "${{ vars.EC2_INSTANCE_ID }}" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "AWS_DEPLOY_ROLE_ARN / EC2_INSTANCE_ID not configured yet; skipping SSM deploy."
+          fi
+
+      - name: Configure AWS credentials via GitHub OIDC (no static keys)
+        if: steps.aws_cfg.outputs.configured == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Trigger zero-downtime rolling deploy on EC2 via AWS SSM Run Command
+        if: steps.aws_cfg.outputs.configured == 'true'
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          INPUT_TAG: ${{ inputs.rollback_tag }}
+          BUILD_TAG: ${{ needs.build-scan-push.outputs.image_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          API_REPO="${REGISTRY}/${ECR_API_REPO}"
+          WEB_REPO="${REGISTRY}/${ECR_WEB_REPO}"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TARGET_TAG="${INPUT_TAG}"
+          else
+            TARGET_TAG="${BUILD_TAG}"
+          fi
+
+          COMMAND_ID="$(aws ssm send-command \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "TicketFlow rolling deploy (${TARGET_TAG:-previous_tag})" \
+            --parameters "commands=[\"bash /opt/ticketflow/scripts/ssm-deploy.sh ${AWS_REGION} ${REGISTRY} ${API_REPO} ${WEB_REPO} ${TARGET_TAG}\"]" \
+            --query "Command.CommandId" \
+            --output text)"
+
+          echo "SSM Command ID: ${COMMAND_ID}"
+          aws ssm wait command-executed --command-id "${COMMAND_ID}" --instance-id "${INSTANCE_ID}" || true
+
+          STATUS="$(aws ssm get-command-invocation --command-id "${COMMAND_ID}" --instance-id "${INSTANCE_ID}" --query "Status" --output text)"
+          echo "=== SSM Command Output (${STATUS}) ==="
+          aws ssm get-command-invocation --command-id "${COMMAND_ID}" --instance-id "${INSTANCE_ID}" --query "StandardOutputContent" --output text
+          STDERR="$(aws ssm get-command-invocation --command-id "${COMMAND_ID}" --instance-id "${INSTANCE_ID}" --query "StandardErrorContent" --output text)"
+          if [[ -n "${STDERR}" && "${STDERR}" != "None" ]]; then
+            echo "=== SSM Stderr ==="
+            echo "${STDERR}"
+          fi
+
+          if [[ "${STATUS}" != "Success" ]]; then
+            exit 1
+          fi
