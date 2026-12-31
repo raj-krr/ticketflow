@@ -208,7 +208,7 @@ jobs:
             --instance-ids "${INSTANCE_ID}" \
             --document-name "AWS-RunShellScript" \
             --comment "TicketFlow rolling deploy (${TARGET_TAG:-previous_tag})" \
-            --parameters "commands=[\"git config --global --add safe.directory /opt/ticketflow && git -c safe.directory=/opt/ticketflow -C /opt/ticketflow fetch origin main && git -c safe.directory=/opt/ticketflow -C /opt/ticketflow reset --hard origin/main && chmod +x /opt/ticketflow/scripts/*.sh && bash /opt/ticketflow/scripts/ssm-deploy.sh ${AWS_REGION} ${REGISTRY} ${API_REPO} ${WEB_REPO} ${TARGET_TAG}\"]" \
+            --parameters "commands=[\"export HOME=/root && git -c safe.directory=/opt/ticketflow -C /opt/ticketflow fetch origin main && git -c safe.directory=/opt/ticketflow -C /opt/ticketflow reset --hard origin/main && chmod +x /opt/ticketflow/scripts/*.sh && bash /opt/ticketflow/scripts/ssm-deploy.sh ${AWS_REGION} ${REGISTRY} ${API_REPO} ${WEB_REPO} ${TARGET_TAG}\"]" \
             --query "Command.CommandId" \
             --output text)"
 

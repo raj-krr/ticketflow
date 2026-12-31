@@ -11,6 +11,7 @@ API_REPO="$3"
 WEB_REPO="$4"
 TARGET_TAG="${5:-}"
 
+export HOME="${HOME:-/root}"
 cd /opt/ticketflow
 
 if [[ -d .git ]]; then
