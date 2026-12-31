@@ -2,6 +2,10 @@
 
 A production-deployed **Node.js + Express + TypeScript + PostgreSQL + Redis (BullMQ)** Ticket Booking REST API with a compact **React + Vite SPA** served same-origin through **Nginx**, running inside a hardened **6-service Docker Compose** stack on AWS EC2 with **GitHub OIDC**, **Trivy vulnerability scanning**, **Amazon ECR**, **AWS SSM zero-SSH rolling deployments**, **S3 backups**, and **CloudWatch Logs & SNS downtime alerting**.
 
+- **Live App & API:** `https://tickets.rajkrr.dev`
+- **Liveness Probe:** `https://tickets.rajkrr.dev/health`
+- **Readiness Probe (DB + Redis):** `https://tickets.rajkrr.dev/ready`
+
 ## System Architecture
 
 ```mermaid
