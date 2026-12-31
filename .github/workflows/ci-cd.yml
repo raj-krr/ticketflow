@@ -100,7 +100,7 @@ jobs:
           docker build --target web --build-arg APP_VERSION=${{ steps.meta.outputs.sha_tag }} -t ticketflow-web:${{ steps.meta.outputs.sha_tag }} .
 
       - name: Scan API image with Trivy (fail on fixable HIGH/CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ticketflow-api:${{ steps.meta.outputs.sha_tag }}
           format: table
@@ -110,7 +110,7 @@ jobs:
           severity: CRITICAL,HIGH
 
       - name: Scan Web (Nginx + SPA) image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ticketflow-web:${{ steps.meta.outputs.sha_tag }}
           format: table
