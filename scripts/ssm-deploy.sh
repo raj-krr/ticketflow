@@ -14,8 +14,8 @@ TARGET_TAG="${5:-}"
 cd /opt/ticketflow
 
 if [[ -d .git ]]; then
-  git fetch origin main
-  git reset --hard origin/main
+  git -c safe.directory=/opt/ticketflow fetch origin main
+  git -c safe.directory=/opt/ticketflow reset --hard origin/main
 fi
 
 chmod +x scripts/*.sh
