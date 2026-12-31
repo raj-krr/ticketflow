@@ -35,7 +35,9 @@ LABEL org.opencontainers.image.title="ticketflow-api" \
       org.opencontainers.image.version="${APP_VERSION}"
 
 WORKDIR /app
-RUN apk add --no-cache dumb-init curl
+RUN apk upgrade --no-cache \
+  && apk add --no-cache dumb-init curl \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn*
 
 COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=backend-builder --chown=node:node /app/dist ./dist
@@ -57,6 +59,8 @@ ARG APP_VERSION=1.0.0
 LABEL org.opencontainers.image.title="ticketflow-web" \
       org.opencontainers.image.description="TicketFlow Nginx LB & React SPA" \
       org.opencontainers.image.version="${APP_VERSION}"
+
+RUN apk upgrade --no-cache
 
 COPY nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY --from=frontend-builder /frontend/dist /usr/share/nginx/html
